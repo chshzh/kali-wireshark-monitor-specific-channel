@@ -28,10 +28,11 @@ That page lists adapters and whether they work with mainline kernel drivers (pre
    ```bash
    iw list | grep -A10 "Supported interface modes"   # see if 'monitor' is listed
    ```
-3. Stop NetworkManager/wpa_supplicant while configuring (optional):
+3. Stop NetworkManager/wpa_supplicant while configuring (strongly recommended):
    ```bash
    systemctl stop NetworkManager wpa_supplicant
    ```
+   NetworkManager periodically re-scans/reconnects Wi‑Fi devices it manages — even ones showing "disconnected" — which can retune the shared radio out from under your monitor interface after you've already set the channel. Skipping this step is a common cause of "I set the channel but Wireshark still captures on the old one." (`setup_mon0.sh` handles this automatically — see Quick Start below.)
 4. Create monitor interface and set the desired channel (example uses channel 165 / 5825 MHz):
    ```bash
    ip link set wlx289401bca7bd down
@@ -175,16 +176,21 @@ sudo ./setup_mon0.sh
 
 The script will:
 1. Verify the adapter is present — if not, it prints a reminder to re-plug and exits.
-2. Clean up any leftover `mon0` from a previous session.
-3. Bring `wlx289401bca7bd` down, create `mon0` in monitor mode, bring it up.
-4. Tune `mon0` to the configured channel / frequency.
-5. Launch Wireshark on `mon0` and start capturing immediately.
+2. Tell NetworkManager to permanently ignore the adapter (persisted in `/etc/NetworkManager/NetworkManager.conf`), so it can't silently retune the radio later.
+3. Clean up any leftover `mon0` from a previous session.
+4. Bring `wlx289401bca7bd` down, create `mon0` in monitor mode, bring it up.
+5. Tune `mon0` to the configured channel / frequency.
+6. Launch Wireshark on `mon0` and start capturing immediately.
 
 > **Note:** This script is intended for a dedicated sniffer adapter (second USB dongle). Your primary Wi-Fi adapter for internet connectivity is not affected.
+
+> **Why unmanage NetworkManager?** NetworkManager periodically re-scans/reconnects Wi‑Fi devices it manages, which can retune the shared radio to a different channel after the script has already set it — the classic symptom is Wireshark capturing on an old/wrong channel no matter what `CHANNEL` is set to. The script fixes this automatically and persistently, so you don't need to run `nmcli device set ... managed no` by hand each time.
 
 ---
 
 ## NetworkManager and `ip` vs `iw`
+
+> If you're using `setup_mon0.sh`, the unmanage step below is already done for you automatically (see Quick Start above). This section describes the manual workflow.
 
 These three tools operate at different layers and often get used together when preparing a wireless interface for monitoring. Knowing their roles helps avoid conflicts.
 

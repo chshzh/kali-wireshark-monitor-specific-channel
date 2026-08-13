@@ -23,6 +23,18 @@ FREQ_MHZ=5825   # used only when CHANNEL=0
 
 log() { echo "[$(date '+%Y-%m-%d %T')] $*"; }
 
+# Map a channel number to its center frequency (MHz). Used as a fallback when
+# 'iw ... set channel' fails, so the fallback always matches CHANNEL instead
+# of a stale, unrelated frequency.
+channel_to_freq() {
+    local ch="$1"
+    if   (( ch == 14 )); then echo 2484
+    elif (( ch >= 1 && ch <= 13 )); then echo $(( 2407 + 5 * ch ))
+    elif (( ch >= 36 && ch <= 177 )); then echo $(( 5000 + 5 * ch ))
+    else return 1
+    fi
+}
+
 # ── Guard: adapter must be present ──────────────────────────────────────────
 if ! ip link show "${IFACE}" &>/dev/null; then
     log "ERROR: Interface ${IFACE} not found."
@@ -31,6 +43,32 @@ if ! ip link show "${IFACE}" &>/dev/null; then
 fi
 
 log "Adapter ${IFACE} detected — setting up ${MON_IFACE}..."
+
+# ── Stop NetworkManager from fighting over the radio ───────────────────────
+# NM periodically re-scans/reconnects even "disconnected" devices it manages,
+# which can retune the shared wiphy out from under mon0. Mark IFACE
+# permanently unmanaged (persists across reboots) instead of relying on a
+# one-off 'nmcli device set managed no', which resets whenever NM re-detects
+# the device.
+NM_CONF="/etc/NetworkManager/NetworkManager.conf"
+IFACE_MAC="$(cat "/sys/class/net/${IFACE}/address" 2>/dev/null || true)"
+
+if [[ -n "${IFACE_MAC}" ]] && command -v nmcli &>/dev/null; then
+    if [[ ! -f "${NM_CONF}" ]] || ! grep -qi "${IFACE_MAC}" "${NM_CONF}"; then
+        log "Telling NetworkManager to permanently ignore ${IFACE} (${IFACE_MAC})..."
+        if [[ -f "${NM_CONF}" ]] && grep -q '^\[keyfile\]' "${NM_CONF}"; then
+            if grep -q '^unmanaged-devices=' "${NM_CONF}"; then
+                sed -i "/^unmanaged-devices=/ s/\$/;mac:${IFACE_MAC}/" "${NM_CONF}"
+            else
+                sed -i "/^\[keyfile\]/a unmanaged-devices=mac:${IFACE_MAC}" "${NM_CONF}"
+            fi
+        else
+            printf '\n[keyfile]\nunmanaged-devices=mac:%s\n' "${IFACE_MAC}" >> "${NM_CONF}"
+        fi
+        nmcli general reload
+    fi
+    nmcli device set "${IFACE}" managed no 2>/dev/null || true
+fi
 
 # ── Tear down any previous monitor interface with the same name ───────────
 if ip link show "${MON_IFACE}" &>/dev/null; then
@@ -48,8 +86,12 @@ ip link set "${MON_IFACE}" up
 if [[ "${CHANNEL}" -ne 0 ]]; then
     log "Setting ${MON_IFACE} to channel ${CHANNEL}..."
     if ! iw dev "${MON_IFACE}" set channel "${CHANNEL}"; then
-        log "WARNING: 'set channel' failed — trying freq ${FREQ_MHZ} MHz instead..."
-        iw dev "${MON_IFACE}" set freq "${FREQ_MHZ}" || log "WARNING: 'set freq' also failed — interface is up but channel is unset."
+        if fallback_freq=$(channel_to_freq "${CHANNEL}"); then
+            log "WARNING: 'set channel' failed — trying freq ${fallback_freq} MHz instead..."
+            iw dev "${MON_IFACE}" set freq "${fallback_freq}" || log "WARNING: 'set freq' also failed — interface is up but channel is unset."
+        else
+            log "WARNING: 'set channel ${CHANNEL}' failed and no frequency mapping is available for it — interface is up but channel is unset."
+        fi
     fi
 elif [[ "${FREQ_MHZ}" -ne 0 ]]; then
     log "Setting ${MON_IFACE} to ${FREQ_MHZ} MHz..."
