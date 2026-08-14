@@ -102,6 +102,8 @@ if [[ "${FORCE_INSTALL}" == "true" ]]; then
 elif [[ ! -f /etc/systemd/system/setup-mon0.service ]] || \
      [[ ! -f /etc/sudoers.d/capture-nopasswd ]] || \
      [[ ! -f /usr/local/bin/setup_mon0.sh ]] || \
+     [[ ! -f /usr/local/bin/sniffer-desktop-notify.sh ]] || \
+     [[ ! -f /etc/profile.d/sniffer-motd.sh ]] || \
      ! command -v avahi-daemon &>/dev/null; then
     AUTO_INSTALL=true
 fi
@@ -140,7 +142,7 @@ if [[ "${AUTO_INSTALL}" == "true" ]]; then
     TARGET_USER="${SUDO_USER:-$(logname 2>/dev/null || echo "")}"
     if [[ -z "${TARGET_USER}" || "${TARGET_USER}" == "root" ]]; then
         # Fallback to first normal user with UID >= 1000
-        TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1; exit}' /etc/passwd || echo "")"
+        TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1; exit}' /etc/passwd |cd user1cd | echo "")"
     fi
 
     if [[ -n "${TARGET_USER}" && "${TARGET_USER}" != "root" ]]; then
@@ -202,16 +204,23 @@ fi
 EOF
     chmod +x /etc/profile.d/sniffer-motd.sh
 
+    # Ensure /etc/bash.bashrc sources it so EVERY local GUI terminal window shows it too
+    if ! grep -q 'sniffer-motd.sh' /etc/bash.bashrc 2>/dev/null; then
+        printf '\n[ -f /etc/profile.d/sniffer-motd.sh ] && . /etc/profile.d/sniffer-motd.sh\n' >> /etc/bash.bashrc
+    fi
+
     # Configure Desktop GUI login notification / popup
     cat <<'EOF' > /usr/local/bin/sniffer-desktop-notify.sh
 #!/usr/bin/env bash
-# Runs on desktop login to notify user of sniffer status
-sleep 3
+# Runs on desktop login (or manually) to notify user of sniffer status
+if [[ "${1:-}" != "--now" ]]; then
+    sleep 3
+fi
 
 if ip link show mon0 &>/dev/null && iw dev mon0 info &>/dev/null; then
     ch="$(iw dev mon0 info 2>/dev/null | grep -o 'channel [0-9]*' || echo 'active')"
     if command -v notify-send &>/dev/null; then
-        notify-send -i network-wireless "Wi-Fi Sniffer Ready (${ch})" "Hostname: sniffer.local\nReady for macOS live capture (sniff command)."
+        notify-send -i network-wireless -t 8000 "Wi-Fi Sniffer is READY (${ch})" "Hostname: sniffer.local\nRun capture from macOS Terminal: sniff 165"
     fi
 else
     # USB adapter not connected: show GUI popup window reminder
@@ -400,6 +409,11 @@ if [[ "${LAUNCH_WIRESHARK}" == "true" ]]; then
     fi
 else
     log "Monitor interface ${MON_IFACE} is ready."
+fi
+
+# Trigger desktop notification if desktop environment is active
+if [[ -x /usr/local/bin/sniffer-desktop-notify.sh ]]; then
+    /usr/local/bin/sniffer-desktop-notify.sh --now 2>/dev/null &
 fi
 
 if [[ "${AUTO_INSTALL}" == "true" ]]; then
