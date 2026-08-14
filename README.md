@@ -154,7 +154,7 @@ Security note:
 Edit the variables at the top of `setup_mon0.sh` to match your environment:
 
 ```bash
-IFACE="wlx289401bca7bd"   # physical interface name of your sniffer adapter
+IFACE="auto"               # "auto" to detect wlx* adapter automatically, or specify interface name
 MON_IFACE="mon0"           # name for the monitor virtual interface
 CHANNEL=165                # Wi-Fi channel to lock to (set to 0 to use FREQ_MHZ)
 FREQ_MHZ=5825              # frequency in MHz (used when CHANNEL=0)

@@ -9,14 +9,14 @@
 # then launches Wireshark on that interface.
 #
 # Configuration: edit the variables below to match your environment.
-# IFACE     : physical Wi-Fi interface name of the sniffer adapter
+# IFACE     : physical Wi-Fi interface name of the sniffer adapter ("auto" to detect wlx* automatically)
 # MON_IFACE : name for the monitor virtual interface
 # CHANNEL   : Wi-Fi channel to lock to (0 = skip, use FREQ_MHZ instead)
 # FREQ_MHZ  : frequency in MHz (used when CHANNEL=0)
 
 set -euo pipefail
 
-IFACE="wlx289401bca7bd"
+IFACE="${IFACE:-auto}"
 MON_IFACE="mon0"
 CHANNEL=165
 FREQ_MHZ=5825   # used only when CHANNEL=0
@@ -35,9 +35,29 @@ channel_to_freq() {
     fi
 }
 
+# ── Auto-detect interface if set to "auto" ──────────────────────────────────
+if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]]; then
+    matched_ifaces=()
+    for dev in /sys/class/net/wlx*; do
+        if [[ -d "${dev}" ]]; then
+            matched_ifaces+=( "$(basename "${dev}")" )
+        fi
+    done
+    if [[ ${#matched_ifaces[@]} -ge 1 ]]; then
+        IFACE="${matched_ifaces[0]}"
+        if [[ ${#matched_ifaces[@]} -gt 1 ]]; then
+            log "NOTE: Multiple wlx adapters found (${matched_ifaces[*]}). Using ${IFACE}."
+        fi
+    fi
+fi
+
 # ── Guard: adapter must be present ──────────────────────────────────────────
-if ! ip link show "${IFACE}" &>/dev/null; then
-    log "ERROR: Interface ${IFACE} not found."
+if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]] || ! ip link show "${IFACE}" &>/dev/null; then
+    if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]]; then
+        log "ERROR: USB Wi-Fi adapter (wlx*) not found."
+    else
+        log "ERROR: Interface ${IFACE} not found."
+    fi
     log "Unplug and re-plug the USB Wi-Fi adapter, then run this script again."
     exit 1
 fi
