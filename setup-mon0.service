@@ -1,0 +1,11 @@
+[Unit]
+Description=Set up Wi-Fi Monitor Interface mon0 at Boot
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/setup_mon0.sh --wait 15
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

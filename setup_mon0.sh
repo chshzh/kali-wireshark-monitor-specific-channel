@@ -1,27 +1,184 @@
 #!/usr/bin/env bash
-# setup_mon0.sh — Set up a Wi-Fi monitor interface and open Wireshark.
+# setup_mon0.sh — Set up a Wi-Fi monitor interface & configure sniffer VM.
 #
-# Usage: sudo ./setup_mon0.sh
-#   (or: sudo /usr/local/sbin/setup_mon0.sh after installing)
+# Usage:
+#   sudo ./setup_mon0.sh                  # Run setup. Auto-installs everything if first run on a new VM,
+#                                         # otherwise configures mon0 immediately.
+#   sudo ./setup_mon0.sh -c 36            # Setup mon0 on channel 36
+#   sudo ./setup_mon0.sh --gui            # Setup mon0 and launch local Wireshark GUI
+#   sudo ./setup_mon0.sh -w 15            # Wait up to 15s for USB adapter (boot service)
+#   sudo ./setup_mon0.sh --install        # Force full re-installation / update of VM setup
 #
-# Run this script after plugging in the sniffer USB adapter.
-# It creates mon0 on the adapter, tunes it to the configured channel,
-# then launches Wireshark on that interface.
-#
-# Configuration: edit the variables below to match your environment.
-# IFACE     : physical Wi-Fi interface name of the sniffer adapter ("auto" to detect wlx* automatically)
-# MON_IFACE : name for the monitor virtual interface
-# CHANNEL   : Wi-Fi channel to lock to (0 = skip, use FREQ_MHZ instead)
-# FREQ_MHZ  : frequency in MHz (used when CHANNEL=0)
+# Configuration: edit the variables below or pass command-line arguments.
+# IFACE            : physical Wi-Fi interface name ("auto" to detect wlx* automatically)
+# MON_IFACE        : name for the monitor virtual interface
+# CHANNEL          : Wi-Fi channel to lock to (0 = use FREQ_MHZ)
+# FREQ_MHZ         : frequency in MHz (used when CHANNEL=0)
+# LAUNCH_WIRESHARK : true to open local Wireshark GUI, false for headless/remote capture
+# WAIT_SECS        : seconds to wait for USB adapter to appear before failing
 
 set -euo pipefail
 
+SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
 IFACE="${IFACE:-auto}"
 MON_IFACE="mon0"
 CHANNEL=165
 FREQ_MHZ=5825   # used only when CHANNEL=0
+LAUNCH_WIRESHARK="${LAUNCH_WIRESHARK:-false}"
+WAIT_SECS="${WAIT_SECS:-0}"
+FORCE_INSTALL=false
 
 log() { echo "[$(date '+%Y-%m-%d %T')] $*"; }
+
+# ── Parse command-line arguments ─────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -I|--install)
+            FORCE_INSTALL=true
+            shift
+            ;;
+        -g|--gui)
+            LAUNCH_WIRESHARK=true
+            shift
+            ;;
+        --no-gui)
+            LAUNCH_WIRESHARK=false
+            shift
+            ;;
+        -c|--channel)
+            CHANNEL="$2"
+            shift 2
+            ;;
+        -f|--freq)
+            FREQ_MHZ="$2"
+            CHANNEL=0
+            shift 2
+            ;;
+        -i|--interface)
+            IFACE="$2"
+            shift 2
+            ;;
+        -m|--mon-interface)
+            MON_IFACE="$2"
+            shift 2
+            ;;
+        -w|--wait)
+            WAIT_SECS="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: sudo $0 [options]"
+            echo ""
+            echo "Options:"
+            echo "  (no args)                Auto-configures mon0 (auto-installs if first run on new VM)"
+            echo "  -I, --install            Force full re-installation (packages, mDNS, boot service, sudoers)"
+            echo "  -g, --gui                Launch Wireshark GUI after setting up monitor interface"
+            echo "      --no-gui             Do not launch Wireshark GUI (default)"
+            echo "  -c, --channel <num>      Wi-Fi channel (default: 165, 0 = use frequency)"
+            echo "  -f, --freq <MHz>         Frequency in MHz (default: 5825)"
+            echo "  -i, --interface <name>   Physical interface (default: auto)"
+            echo "  -m, --mon-interface <name> Monitor interface name (default: mon0)"
+            echo "  -w, --wait <secs>        Seconds to wait for USB adapter (default: 0)"
+            echo "  -h, --help               Show this help message"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+# ── Root check ───────────────────────────────────────────────────────────────
+if [[ $EUID -ne 0 ]]; then
+    echo "ERROR: This script must be run as root (use sudo)." >&2
+    exit 1
+fi
+
+# ── Auto-Detect if New VM Installation is Required ────────────────────────────
+AUTO_INSTALL=false
+if [[ "${FORCE_INSTALL}" == "true" ]]; then
+    AUTO_INSTALL=true
+elif [[ ! -f /etc/systemd/system/setup-mon0.service ]] || \
+     [[ ! -f /etc/sudoers.d/capture-nopasswd ]] || \
+     [[ ! -f /usr/local/bin/setup_mon0.sh ]] || \
+     ! command -v avahi-daemon &>/dev/null; then
+    AUTO_INSTALL=true
+fi
+
+# ── VM Installation Routine ──────────────────────────────────────────────────
+if [[ "${AUTO_INSTALL}" == "true" ]]; then
+    log "================================================================"
+    log "Detected first-time setup — configuring Sniffer VM..."
+    log "================================================================"
+
+    # 1. Install necessary system packages
+    log "[1/5] Installing required packages (openssh-server, avahi-daemon, iw, tcpdump, dumpcap)..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq openssh-server avahi-daemon avahi-utils iw wireless-tools dumpcap tcpdump >/dev/null
+
+    # 2. Configure Hostname & mDNS (sniffer.local)
+    log "[2/5] Configuring hostname 'sniffer' & mDNS (sniffer.local)..."
+    hostnamectl set-hostname sniffer
+    if grep -q '^127.0.1.1' /etc/hosts; then
+        sed -i 's/^127.0.1.1.*/127.0.1.1\tsniffer/' /etc/hosts
+    else
+        printf '\n127.0.1.1\tsniffer\n' >> /etc/hosts
+    fi
+    systemctl enable --now ssh avahi-daemon >/dev/null 2>&1 || true
+
+    # Open firewall ports if ufw is active
+    if command -v ufw &>/dev/null && ufw status | grep -qw "active"; then
+        log "Configuring ufw firewall rules..."
+        ufw allow 22/tcp >/dev/null 2>&1 || true
+        ufw allow 5353/udp >/dev/null 2>&1 || true
+    fi
+
+    # 3. Configure passwordless sudo for capture commands
+    TARGET_USER="${SUDO_USER:-$(logname 2>/dev/null || echo "")}"
+    if [[ -z "${TARGET_USER}" || "${TARGET_USER}" == "root" ]]; then
+        # Fallback to first normal user with UID >= 1000
+        TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1; exit}' /etc/passwd || echo "")"
+    fi
+
+    if [[ -n "${TARGET_USER}" && "${TARGET_USER}" != "root" ]]; then
+        log "[3/5] Granting passwordless capture permissions to user '${TARGET_USER}'..."
+        cat <<EOF > /etc/sudoers.d/capture-nopasswd
+${TARGET_USER} ALL=(ALL) NOPASSWD: /usr/bin/dumpcap, /usr/sbin/dumpcap, /usr/bin/tcpdump, /usr/sbin/tcpdump, /usr/local/bin/setup_mon0.sh
+EOF
+        chmod 0440 /etc/sudoers.d/capture-nopasswd
+    else
+        log "[3/5] Target user not found; skipping sudoers user-specific config."
+    fi
+
+    # 4. Install script to /usr/local/bin/
+    log "[4/5] Installing setup_mon0.sh to /usr/local/bin/setup_mon0.sh..."
+    cp "${SCRIPT_PATH}" /usr/local/bin/setup_mon0.sh
+    chmod +x /usr/local/bin/setup_mon0.sh
+
+    # 5. Create and enable systemd service for boot auto-start
+    log "[5/5] Creating and enabling systemd service (setup-mon0.service)..."
+    cat <<EOF > /etc/systemd/system/setup-mon0.service
+[Unit]
+Description=Set up Wi-Fi Monitor Interface mon0 at Boot
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/setup_mon0.sh --wait 15
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable setup-mon0.service >/dev/null 2>&1
+
+    log "VM configuration complete! Proceeding with interface setup..."
+    log "----------------------------------------------------------------"
+fi
 
 # Map a channel number to its center frequency (MHz). Used as a fallback when
 # 'iw ... set channel' fails, so the fallback always matches CHANNEL instead
@@ -35,24 +192,48 @@ channel_to_freq() {
     fi
 }
 
-# ── Auto-detect interface if set to "auto" ──────────────────────────────────
-if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]]; then
-    matched_ifaces=()
-    for dev in /sys/class/net/wlx*; do
-        if [[ -d "${dev}" ]]; then
-            matched_ifaces+=( "$(basename "${dev}")" )
+# ── Helper to find physical interface ────────────────────────────────────────
+find_interface() {
+    if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]]; then
+        local matched_ifaces=()
+        for dev in /sys/class/net/wlx*; do
+            if [[ -d "${dev}" ]]; then
+                matched_ifaces+=( "$(basename "${dev}")" )
+            fi
+        done
+        if [[ ${#matched_ifaces[@]} -ge 1 ]]; then
+            DETECTED_IFACE="${matched_ifaces[0]}"
+            if [[ ${#matched_ifaces[@]} -gt 1 ]]; then
+                log "NOTE: Multiple wlx adapters found (${matched_ifaces[*]}). Using ${DETECTED_IFACE}."
+            fi
+            return 0
         fi
-    done
-    if [[ ${#matched_ifaces[@]} -ge 1 ]]; then
-        IFACE="${matched_ifaces[0]}"
-        if [[ ${#matched_ifaces[@]} -gt 1 ]]; then
-            log "NOTE: Multiple wlx adapters found (${matched_ifaces[*]}). Using ${IFACE}."
+        return 1
+    else
+        if ip link show "${IFACE}" &>/dev/null; then
+            DETECTED_IFACE="${IFACE}"
+            return 0
         fi
+        return 1
+    fi
+}
+
+# ── Detect interface (with optional wait loop for boot/hotplug) ─────────────
+DETECTED_IFACE=""
+if ! find_interface; then
+    if (( WAIT_SECS > 0 )); then
+        log "Waiting up to ${WAIT_SECS}s for USB Wi-Fi adapter..."
+        for (( i=1; i<=WAIT_SECS; i++ )); do
+            sleep 1
+            if find_interface; then
+                log "Adapter detected after ${i}s."
+                break
+            fi
+        done
     fi
 fi
 
-# ── Guard: adapter must be present ──────────────────────────────────────────
-if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]] || ! ip link show "${IFACE}" &>/dev/null; then
+if [[ -z "${DETECTED_IFACE}" ]]; then
     if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]]; then
         log "ERROR: USB Wi-Fi adapter (wlx*) not found."
     else
@@ -61,6 +242,7 @@ if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]] || ! ip link show "${IFACE}" &>/d
     log "Unplug and re-plug the USB Wi-Fi adapter, then run this script again."
     exit 1
 fi
+IFACE="${DETECTED_IFACE}"
 
 log "Adapter ${IFACE} detected — setting up ${MON_IFACE}..."
 
@@ -85,7 +267,7 @@ if [[ -n "${IFACE_MAC}" ]] && command -v nmcli &>/dev/null; then
         else
             printf '\n[keyfile]\nunmanaged-devices=mac:%s\n' "${IFACE_MAC}" >> "${NM_CONF}"
         fi
-        nmcli general reload
+        nmcli general reload 2>/dev/null || true
     fi
     nmcli device set "${IFACE}" managed no 2>/dev/null || true
 fi
@@ -122,6 +304,30 @@ fi
 log "Done. Current state:"
 iw dev "${MON_IFACE}" info
 
-# ── Launch Wireshark ─────────────────────────────────────────────────────
-log "Launching Wireshark on ${MON_IFACE}..."
-wireshark -i "${MON_IFACE}" -k &
+# ── Optional: Launch local Wireshark ─────────────────────────────────────
+if [[ "${LAUNCH_WIRESHARK}" == "true" ]]; then
+    if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+        log "WARNING: No display detected (DISPLAY/WAYLAND_DISPLAY unset). Skipping Wireshark GUI launch."
+    elif ! command -v wireshark &>/dev/null; then
+        log "WARNING: wireshark command not found. Skipping GUI launch."
+    else
+        log "Launching Wireshark on ${MON_IFACE}..."
+        wireshark -i "${MON_IFACE}" -k &
+    fi
+else
+    log "Monitor interface ${MON_IFACE} is ready."
+fi
+
+if [[ "${AUTO_INSTALL}" == "true" ]]; then
+    echo ""
+    echo "================================================================"
+    echo " Sniffer VM Setup Successful!"
+    echo "================================================================"
+    echo " Hostname : sniffer.local"
+    echo " Interface: ${MON_IFACE} (Channel ${CHANNEL})"
+    echo " Service  : setup-mon0.service enabled at boot"
+    echo ""
+    echo " To capture live on your Mac, run in macOS Terminal:"
+    echo "   ssh -4 ${TARGET_USER:-user}@sniffer.local \"sudo dumpcap -i ${MON_IFACE} -P -w -\" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -"
+    echo "================================================================"
+fi
