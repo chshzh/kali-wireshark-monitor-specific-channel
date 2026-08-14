@@ -113,10 +113,11 @@ if [[ "${AUTO_INSTALL}" == "true" ]]; then
     log "================================================================"
 
     # 1. Install necessary system packages
-    log "[1/5] Installing required packages (openssh-server, avahi-daemon, iw, tcpdump, dumpcap)..."
+    log "[1/5] Installing required packages (openssh-server, avahi-daemon, iw, tcpdump, tshark, zenity, libnotify-bin)..."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq openssh-server avahi-daemon avahi-utils iw wireless-tools dumpcap tcpdump >/dev/null
+    echo "wireshark-common wireshark-common/install-setuid boolean true" | debconf-set-selections 2>/dev/null || true
+    apt-get install -y -qq openssh-server avahi-daemon avahi-utils iw tcpdump tshark zenity libnotify-bin >/dev/null
 
     # 2. Configure Hostname & mDNS (sniffer.local)
     log "[2/5] Configuring hostname 'sniffer' & mDNS (sniffer.local)..."
@@ -158,7 +159,7 @@ EOF
     chmod +x /usr/local/bin/setup_mon0.sh
 
     # 5. Create and enable systemd service for boot auto-start
-    log "[5/5] Creating and enabling systemd service (setup-mon0.service)..."
+    log "[5/5] Configuring reminders & boot service..."
     cat <<EOF > /etc/systemd/system/setup-mon0.service
 [Unit]
 Description=Set up Wi-Fi Monitor Interface mon0 at Boot
@@ -175,6 +176,66 @@ EOF
 
     systemctl daemon-reload
     systemctl enable setup-mon0.service >/dev/null 2>&1
+
+    # Configure Terminal / SSH login banner reminder
+    cat <<'EOF' > /etc/profile.d/sniffer-motd.sh
+# Sniffer status banner on login / shell open
+if [[ -t 1 ]]; then
+    if ip link show mon0 &>/dev/null && iw dev mon0 info &>/dev/null; then
+        ch="$(iw dev mon0 info 2>/dev/null | grep -o 'channel [0-9]*' || echo 'active')"
+        echo -e "\033[1;32m================================================================\033[0m"
+        echo -e "\033[1;32m 📡 Wi-Fi Sniffer is READY\033[0m (mon0, ${ch}, sniffer.local)"
+        echo -e " To capture live on macOS, run in Mac Terminal:"
+        echo -e "   \033[1;36mssh -4 ${USER}@sniffer.local \"sudo dumpcap -i mon0 -P -w -\" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -\033[0m"
+        echo -e "   \033[1m(or run shortcut: sniff 165)\033[0m"
+        echo -e "\033[1;32m================================================================\033[0m"
+    else
+        echo -e "\033[1;33m================================================================\033[0m"
+        echo -e "\033[1;31m ⚠️  Wi-Fi Sniffer: USB adapter is NOT connected!\033[0m"
+        echo -e " In VMware Fusion top menu:"
+        echo -e "   \033[1;33mVirtual Machine ➔ USB & Bluetooth ➔ Check your Wi-Fi adapter\033[0m"
+        echo -e " Tip: In VM Settings, set 'Plug In Action' to 'Connect to Linux'."
+        echo -e " Then run: \033[1msudo setup_mon0.sh\033[0m"
+        echo -e "\033[1;33m================================================================\033[0m"
+    fi
+fi
+EOF
+    chmod +x /etc/profile.d/sniffer-motd.sh
+
+    # Configure Desktop GUI login notification / popup
+    cat <<'EOF' > /usr/local/bin/sniffer-desktop-notify.sh
+#!/usr/bin/env bash
+# Runs on desktop login to notify user of sniffer status
+sleep 3
+
+if ip link show mon0 &>/dev/null && iw dev mon0 info &>/dev/null; then
+    ch="$(iw dev mon0 info 2>/dev/null | grep -o 'channel [0-9]*' || echo 'active')"
+    if command -v notify-send &>/dev/null; then
+        notify-send -i network-wireless "Wi-Fi Sniffer Ready (${ch})" "Hostname: sniffer.local\nReady for macOS live capture (sniff command)."
+    fi
+else
+    # USB adapter not connected: show GUI popup window reminder
+    if command -v zenity &>/dev/null; then
+        zenity --warning --title="Wi-Fi Sniffer: USB Not Connected" \
+            --text="<big><b>⚠️ USB Wi-Fi Adapter Not Connected</b></big>\n\nThe Wi-Fi dongle is not attached to this Ubuntu VM.\n\n<b>How to fix in VMware Fusion:</b>\n1. Top Menu: <b>Virtual Machine ➔ USB & Bluetooth ➔ Check Wi-Fi Adapter</b>\n2. (Recommended) <b>Virtual Machine ➔ Settings ➔ USB & Bluetooth ➔ Set 'Connect to Linux'</b>" \
+            --width=450 2>/dev/null &
+    elif command -v notify-send &>/dev/null; then
+        notify-send -u critical -i dialog-warning "Wi-Fi Sniffer: USB Not Connected" "Please attach USB Wi-Fi dongle via VMware Fusion menu:\nVirtual Machine -> USB & Bluetooth"
+    fi
+fi
+EOF
+    chmod +x /usr/local/bin/sniffer-desktop-notify.sh
+
+    mkdir -p /etc/xdg/autostart
+    cat <<'EOF' > /etc/xdg/autostart/sniffer-notify.desktop
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi Sniffer Notifier
+Exec=/usr/local/bin/sniffer-desktop-notify.sh
+Hidden=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true
+EOF
 
     log "VM configuration complete! Proceeding with interface setup..."
     log "----------------------------------------------------------------"
@@ -234,12 +295,35 @@ if ! find_interface; then
 fi
 
 if [[ -z "${DETECTED_IFACE}" ]]; then
-    if [[ "${IFACE}" == "auto" || -z "${IFACE}" ]]; then
-        log "ERROR: USB Wi-Fi adapter (wlx*) not found."
-    else
-        log "ERROR: Interface ${IFACE} not found."
+    echo "" >&2
+    log "================================================================" >&2
+    log "ERROR: USB Wi-Fi adapter not found in Ubuntu VM!" >&2
+    log "================================================================" >&2
+    
+    # Check if any wireless/USB devices show up in lsusb
+    if command -v lsusb &>/dev/null; then
+        usb_devs="$(lsusb 2>/dev/null || true)"
+        if [[ -n "${usb_devs}" ]]; then
+            log "Connected USB devices in VM:" >&2
+            echo "${usb_devs}" | while read -r line; do echo "  * $line" >&2; done
+        fi
     fi
-    log "Unplug and re-plug the USB Wi-Fi adapter, then run this script again."
+
+    echo "" >&2
+    log "Reminders to fix this in VMware Fusion / Hypervisor:" >&2
+    log "1. Pass USB dongle to VM:" >&2
+    log "   In VMware Fusion top menu: Virtual Machine -> USB & Bluetooth -> Check your Wi-Fi adapter." >&2
+    log "2. Set Auto-Connect on Boot (Permanent Fix):" >&2
+    log "   Virtual Machine -> Settings... -> USB & Bluetooth -> Select your Wi-Fi dongle -> set 'Plug In Action' to 'Connect to Linux'." >&2
+    log "3. If already checked, unplug and re-plug the USB adapter." >&2
+    log "================================================================" >&2
+
+    # If running with a GUI display active, also pop up a visual warning window
+    if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]] && command -v zenity &>/dev/null; then
+        zenity --warning --title="Wi-Fi Sniffer: USB Not Connected" \
+            --text="<big><b>⚠️ USB Wi-Fi Adapter Not Connected</b></big>\n\nThe Wi-Fi dongle is not attached to this Ubuntu VM.\n\n<b>How to fix in VMware Fusion:</b>\n1. Top Menu: <b>Virtual Machine ➔ USB & Bluetooth ➔ Check Wi-Fi Adapter</b>\n2. <b>Virtual Machine ➔ Settings ➔ USB & Bluetooth ➔ Set 'Connect to Linux'</b>" \
+            --width=450 2>/dev/null &
+    fi
     exit 1
 fi
 IFACE="${DETECTED_IFACE}"
