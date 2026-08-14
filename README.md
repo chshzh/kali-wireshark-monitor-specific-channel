@@ -41,9 +41,14 @@ A complete guide and automation toolkit for using an **Ubuntu Linux VM** (VMware
 * **Recommended:** USB Wi-Fi 6/6E/7 adapters with in-kernel Linux driver support (e.g. Netgear A9000 / Mediatek / Realtek).
 * Reference: [Linux In-Kernel Supported USB Wi-Fi Adapters](https://github.com/morrownr/USB-WiFi/blob/main/home/USB_WiFi_Adapters_that_are_supported_with_Linux_in-kernel_drivers.md#be6500---usb30---24-ghz-5-ghz-and-6-ghz-wifi-7)
 
-### VM Hypervisor Settings
-1. **USB Pass-Through:** In VMware Fusion / UTM settings, connect the USB Wi-Fi dongle directly to the **Ubuntu VM**.
-2. **Network Adapter:** Set network mode to **NAT** (default). macOS will assign an IP to the VM on the `vmnet` interface.
+### VM Hypervisor Settings (VMware Fusion)
+1. **Connect USB Dongle:** In the top menu: `Virtual Machine` → `USB & Bluetooth` → Check your USB Wi-Fi adapter.
+2. **Permanent Auto-Connect on Boot (Prevent Disconnects on Reboot):**
+   * Open `Virtual Machine` → `Settings...` → `USB & Bluetooth`.
+   * Click the arrow next to your USB Wi-Fi Adapter (or select it from the list).
+   * Under **"Plug In Action"** (or "When this device is plugged in"), choose **"Connect to Linux"** (instead of "Ask what to do" or "Connect to Mac").
+   * This forces VMware Fusion to automatically attach the USB Wi-Fi dongle to the Ubuntu VM whenever the VM boots up or the dongle is re-plugged.
+3. **Network Adapter:** Set network mode to **NAT** (default). macOS will assign an IP to the VM on the virtual network.
 
 ---
 
@@ -56,12 +61,15 @@ sudo ./setup_mon0.sh
 ```
 
 ### What `setup_mon0.sh` does automatically:
-1. **Dependency Installation:** Automatically installs `openssh-server`, `avahi-daemon`, `iw`, `dumpcap`, and `tcpdump`.
+1. **Dependency Installation:** Automatically installs `openssh-server`, `avahi-daemon`, `iw`, `tcpdump`, and `tshark` (which provides `dumpcap`).
 2. **mDNS Resolution (`sniffer.local`):** Sets hostname to `sniffer` and starts `avahi-daemon` so macOS can reach the VM by name regardless of DHCP IP changes.
 3. **Passwordless Capture:** Adds `/etc/sudoers.d/capture-nopasswd` so remote SSH packet streams never hang on password prompts.
 4. **Permanent NetworkManager Unmanage:** Instructs NetworkManager to ignore the USB adapter's MAC address so the OS never silently retunes the channel.
 5. **Systemd Boot Service (`setup-mon0.service`):** Configures `mon0` in monitor mode automatically on every VM reboot without opening local GUI windows.
-6. **Initial Tuning:** Immediately creates `mon0` and tunes it to default **Channel 165** (5825 MHz).
+6. **Automatic Status & USB Reminders:**
+   * **Desktop Login:** Pops up a warning window (`zenity`) if the USB dongle is missing, or displays a desktop notification when `mon0` is ready.
+   * **Terminal / SSH Login:** Prints a colorful banner on login with the current channel and exact Mac capture command.
+7. **Initial Tuning:** Immediately creates `mon0` and tunes it to default **Channel 165** (5825 MHz).
 
 ---
 
@@ -134,9 +142,9 @@ If you prefer launching captures directly from the Wireshark GUI on macOS:
 
 ---
 
-### Method C: Create macOS Terminal Shortcut (Optional)
+### Method C: Create macOS Terminal Shortcut (Recommended)
 
-Add this helper function to your `~/.zshrc` on macOS:
+Add this enhanced helper function to your `~/.zshrc` on macOS. It pre-checks that the Wi-Fi adapter is connected before launching Wireshark, providing an immediate reminder if the USB device is disconnected:
 
 ```bash
 # Add to ~/.zshrc
@@ -144,8 +152,13 @@ sniff() {
     local ch="${1:-165}"
     local user="charlie"  # replace with your Ubuntu username
     
-    echo "Tuning sniffer to Channel $ch..."
-    ssh -4 "${user}@sniffer.local" "sudo setup_mon0.sh -c $ch"
+    echo "Checking sniffer and tuning to Channel $ch..."
+    if ! ssh -4 "${user}@sniffer.local" "sudo /usr/local/bin/setup_mon0.sh -c $ch"; then
+        echo "" >&2
+        echo "❌ Sniffer setup failed! Check if USB Wi-Fi adapter is attached to the VM." >&2
+        echo "   In VMware Fusion: Virtual Machine -> USB & Bluetooth -> Check your Wi-Fi adapter." >&2
+        return 1
+    fi
     
     echo "Starting Wireshark on macOS..."
     ssh -4 "${user}@sniffer.local" "sudo dumpcap -i mon0 -P -w -" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -
@@ -154,8 +167,8 @@ sniff() {
 
 Now you can capture any channel with a single command from your Mac:
 ```bash
-sniff 36       # Tunes to Channel 36 and opens Wireshark
-sniff 165      # Tunes to Channel 165 and opens Wireshark
+sniff 36       # Checks adapter, tunes to Channel 36, and opens Wireshark
+sniff 165      # Checks adapter, tunes to Channel 165, and opens Wireshark
 ```
 
 ---
@@ -195,6 +208,7 @@ To view unencrypted payload data (DNS, TLS handshakes, HTTP, MQTT):
 
 | Issue / Error | Root Cause | Solution |
 | :--- | :--- | :--- |
+| `USB Wi-Fi adapter not found in Ubuntu VM` | The USB dongle is connected to the Mac host instead of the VM after reboot. | In VMware Fusion: `Virtual Machine` → `USB & Bluetooth` → Check your adapter. Set `Plug In Action` to `Connect to Linux` in VM Settings for permanent auto-connect. |
 | `sudo: A terminal is required to authenticate` | `sudo` on Ubuntu tried to prompt for a password during non-interactive SSH pipe. | Run `sudo ./setup_mon0.sh` on Ubuntu once to configure `/etc/sudoers.d/capture-nopasswd`. |
 | `End of file on pipe magic during open.` | Wireshark received 0 bytes on stdin because remote SSH command failed immediately. | Run SSH command without Wireshark pipe (`ssh charlie@sniffer.local "sudo dumpcap -i mon0 -c 1"`) to see error. |
 | `The authenticity of host 'sniffer.local' can't be established` | SSH host key prompt is blocking standard input in the pipe. | Run `ssh-keyscan -H sniffer.local >> ~/.ssh/known_hosts` on macOS. |
