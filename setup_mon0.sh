@@ -71,6 +71,7 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Options:"
             echo "  (no args)                Auto-configures mon0 (auto-installs if first run on new VM)"
+            echo "  --info                   Display macOS Wireshark connection guide (CLI & GUI)"
             echo "  -I, --install            Force full re-installation (packages, mDNS, boot service, sudoers)"
             echo "  -g, --gui                Launch Wireshark GUI after setting up monitor interface"
             echo "      --no-gui             Do not launch Wireshark GUI (default)"
@@ -80,6 +81,18 @@ while [[ $# -gt 0 ]]; do
             echo "  -m, --mon-interface <name> Monitor interface name (default: mon0)"
             echo "  -w, --wait <secs>        Seconds to wait for USB adapter (default: 0)"
             echo "  -h, --help               Show this help message"
+            exit 0
+            ;;
+        --info)
+            if [[ -x /usr/local/bin/sniffer-info ]]; then
+                /usr/local/bin/sniffer-info
+            else
+                echo "Sniffer Hostname : sniffer.local"
+                echo "Monitor Interface: mon0"
+                echo ""
+                echo "Run in macOS Terminal:"
+                echo "  ssh -4 ${SUDO_USER:-user}@sniffer.local \"sudo dumpcap -i mon0 -P -w -\" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -"
+            fi
             exit 0
             ;;
         *)
@@ -103,6 +116,7 @@ elif [[ ! -f /etc/systemd/system/setup-mon0.service ]] || \
      [[ ! -f /etc/sudoers.d/capture-nopasswd ]] || \
      [[ ! -f /usr/local/bin/setup_mon0.sh ]] || \
      [[ ! -f /usr/local/bin/sniffer-desktop-notify.sh ]] || \
+     [[ ! -f /usr/local/bin/sniffer-info ]] || \
      [[ ! -f /etc/profile.d/sniffer-motd.sh ]] || \
      ! command -v avahi-daemon &>/dev/null; then
     AUTO_INSTALL=true
@@ -212,28 +226,98 @@ EOF
     # Configure Desktop GUI login notification / popup
     cat <<'EOF' > /usr/local/bin/sniffer-desktop-notify.sh
 #!/usr/bin/env bash
-# Runs on desktop login (or manually) to notify user of sniffer status
+# Runs on desktop login (or manually) to display sniffer status window
 if [[ "${1:-}" != "--now" ]]; then
-    sleep 3
+    sleep 2
 fi
 
+# Wait up to 5s if mon0 is still initializing from boot service
+for i in {1..5}; do
+    if ip link show mon0 &>/dev/null && iw dev mon0 info &>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+
 if ip link show mon0 &>/dev/null && iw dev mon0 info &>/dev/null; then
-    ch="$(iw dev mon0 info 2>/dev/null | grep -o 'channel [0-9]*' || echo 'active')"
-    if command -v notify-send &>/dev/null; then
-        notify-send -i network-wireless -t 8000 "Wi-Fi Sniffer is READY (${ch})" "Hostname: sniffer.local\nRun capture from macOS Terminal: sniff 165"
+    # Sniffer is ready: pop up the Mac Host Connection Guide window
+    if [[ -x /usr/local/bin/sniffer-info ]]; then
+        /usr/local/bin/sniffer-info
     fi
 else
-    # USB adapter not connected: show GUI popup window reminder
+    # USB adapter not connected: pop up the USB Disconnect Warning window
     if command -v zenity &>/dev/null; then
         zenity --warning --title="Wi-Fi Sniffer: USB Not Connected" \
             --text="<big><b>⚠️ USB Wi-Fi Adapter Not Connected</b></big>\n\nThe Wi-Fi dongle is not attached to this Ubuntu VM.\n\n<b>How to fix in VMware Fusion:</b>\n1. Top Menu: <b>Virtual Machine ➔ USB & Bluetooth ➔ Check Wi-Fi Adapter</b>\n2. (Recommended) <b>Virtual Machine ➔ Settings ➔ USB & Bluetooth ➔ Set 'Connect to Linux'</b>" \
-            --width=450 2>/dev/null &
+            --width=460 2>/dev/null &
     elif command -v notify-send &>/dev/null; then
         notify-send -u critical -i dialog-warning "Wi-Fi Sniffer: USB Not Connected" "Please attach USB Wi-Fi dongle via VMware Fusion menu:\nVirtual Machine -> USB & Bluetooth"
     fi
 fi
 EOF
     chmod +x /usr/local/bin/sniffer-desktop-notify.sh
+
+    # Configure sniffer-info helper command
+    cat <<'EOF' > /usr/local/bin/sniffer-info
+#!/usr/bin/env bash
+# sniffer-info — Display macOS Host connection guide in terminal or GUI window
+
+TARGET_USER="${SUDO_USER:-$(logname 2>/dev/null || whoami 2>/dev/null || echo "user")}"
+if [[ "${TARGET_USER}" == "root" ]]; then
+    TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1; exit}' /etc/passwd || echo "user")"
+fi
+CH="$(iw dev mon0 info 2>/dev/null | grep -o 'channel [0-9]*' | awk '{print $2}' || echo "165")"
+
+if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]] && command -v zenity &>/dev/null; then
+    zenity --info --title="Wi-Fi Sniffer — macOS Host Setup Guide" \
+        --text="<big><b>📡 Wi-Fi Sniffer is READY (Channel ${CH})</b></big>\n\n<b>Hostname:</b> sniffer.local\n<b>Interface:</b> mon0\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n<b><u>HOW TO CAPTURE FROM MAC HOST:</u></b>\n\n<b>1. Live Stream in Mac Terminal:</b>\n<tt>ssh -4 ${TARGET_USER}@sniffer.local \"sudo dumpcap -i mon0 -P -w -\" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -</tt>\n\n<b>2. Terminal Shortcut (in ~/.zshrc on Mac):</b>\n<tt>sniff ${CH}</tt>\n\n<b>3. Wireshark GUI Extcap (sshdump):</b>\nServer: <b>sniffer.local</b> | User: <b>${TARGET_USER}</b> | Interface: <b>mon0</b> | Check: <b>Use sudo</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" \
+        --width=580 2>/dev/null &
+fi
+
+echo ""
+echo "================================================================"
+echo " 📡 Wi-Fi Sniffer Status: READY (mon0, Channel ${CH})"
+echo "================================================================"
+echo " Hostname : sniffer.local"
+echo " Interface: mon0"
+echo ""
+echo " 💻 HOW TO USE ON MAC HOST:"
+echo ""
+echo " 1. Live Capture (Run in macOS Terminal):"
+echo "    ssh -4 ${TARGET_USER}@sniffer.local \"sudo dumpcap -i mon0 -P -w -\" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -"
+echo ""
+echo " 2. macOS Shortcut (Add to ~/.zshrc on Mac):"
+echo "    sniff ${CH}"
+echo ""
+echo " 3. Wireshark GUI Extcap (sshdump / wifidump):"
+echo "    • Server: sniffer.local"
+echo "    • User: ${TARGET_USER}"
+echo "    • Interface: mon0"
+echo "    • Check: 'Use sudo on the remote machine'"
+echo "================================================================"
+EOF
+    chmod +x /usr/local/bin/sniffer-info
+
+    # Create Desktop Launcher
+    mkdir -p /usr/share/applications
+    cat <<'EOF' > /usr/share/applications/sniffer-info.desktop
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi Sniffer Mac Guide
+Comment=Show Wireshark Mac Host Connection Guide
+Exec=/usr/local/bin/sniffer-info
+Icon=network-wireless
+Terminal=false
+Categories=Network;Utility;
+EOF
+
+    # Copy launcher to user's Desktop if available
+    USER_HOME="$(eval echo "~${TARGET_USER}" 2>/dev/null || echo "")"
+    if [[ -n "${USER_HOME}" && -d "${USER_HOME}/Desktop" ]]; then
+        cp /usr/share/applications/sniffer-info.desktop "${USER_HOME}/Desktop/" 2>/dev/null || true
+        chmod +x "${USER_HOME}/Desktop/sniffer-info.desktop" 2>/dev/null || true
+        chown "${TARGET_USER}:${TARGET_USER}" "${USER_HOME}/Desktop/sniffer-info.desktop" 2>/dev/null || true
+    fi
 
     mkdir -p /etc/xdg/autostart
     cat <<'EOF' > /etc/xdg/autostart/sniffer-notify.desktop
@@ -416,16 +500,29 @@ if [[ -x /usr/local/bin/sniffer-desktop-notify.sh ]]; then
     /usr/local/bin/sniffer-desktop-notify.sh --now 2>/dev/null &
 fi
 
-if [[ "${AUTO_INSTALL}" == "true" ]]; then
-    echo ""
-    echo "================================================================"
-    echo " Sniffer VM Setup Successful!"
-    echo "================================================================"
-    echo " Hostname : sniffer.local"
-    echo " Interface: ${MON_IFACE} (Channel ${CHANNEL})"
-    echo " Service  : setup-mon0.service enabled at boot"
-    echo ""
-    echo " To capture live on your Mac, run in macOS Terminal:"
-    echo "   ssh -4 ${TARGET_USER:-user}@sniffer.local \"sudo dumpcap -i ${MON_IFACE} -P -w -\" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -"
-    echo "================================================================"
+TARGET_USER="${SUDO_USER:-$(logname 2>/dev/null || echo "user")}"
+if [[ "${TARGET_USER}" == "root" ]]; then
+    TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1; exit}' /etc/passwd || echo "user")"
 fi
+
+echo ""
+echo "================================================================"
+echo " 📡 Wi-Fi Sniffer is READY on Channel ${CHANNEL} (${MON_IFACE})"
+echo "================================================================"
+echo " Hostname : sniffer.local"
+echo " Interface: ${MON_IFACE}"
+echo ""
+echo " 💻 HOW TO USE ON MAC HOST:"
+echo ""
+echo " 1. Live Capture (Run in macOS Terminal):"
+echo "    ssh -4 ${TARGET_USER}@sniffer.local \"sudo dumpcap -i ${MON_IFACE} -P -w -\" | /Applications/Wireshark.app/Contents/MacOS/Wireshark -k -i -"
+echo ""
+echo " 2. macOS Zsh Shortcut (Add to ~/.zshrc on Mac):"
+echo "    sniff ${CHANNEL}"
+echo ""
+echo " 3. Wireshark GUI Extcap (sshdump / wifidump):"
+echo "    • Server: sniffer.local"
+echo "    • User: ${TARGET_USER}"
+echo "    • Interface: ${MON_IFACE}"
+echo "    • Check: 'Use sudo on the remote machine'"
+echo "================================================================"

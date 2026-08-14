@@ -66,9 +66,10 @@ sudo ./setup_mon0.sh
 3. **Passwordless Capture:** Adds `/etc/sudoers.d/capture-nopasswd` so remote SSH packet streams never hang on password prompts.
 4. **Permanent NetworkManager Unmanage:** Instructs NetworkManager to ignore the USB adapter's MAC address so the OS never silently retunes the channel.
 5. **Systemd Boot Service (`setup-mon0.service`):** Configures `mon0` in monitor mode automatically on every VM reboot without opening local GUI windows.
-6. **Automatic Status & USB Reminders:**
+6. **Automatic Status & Reminders:**
    * **Desktop Login:** Pops up a warning window (`zenity`) if the USB dongle is missing, or displays a desktop notification when `mon0` is ready.
    * **Terminal / SSH Login:** Prints a colorful banner on login with the current channel and exact Mac capture command.
+   * **Mac Setup Guide (`sniffer-info`):** Run `sniffer-info` anytime in Ubuntu terminal or double-click the `Wi-Fi Sniffer Mac Guide` on desktop to open a GUI dialog with Mac connection commands.
 7. **Initial Tuning:** Immediately creates `mon0` and tunes it to default **Channel 165** (5825 MHz).
 
 ---
